@@ -338,6 +338,15 @@ function parseReport(text) {
     result.matched.start = true;
   }
 
+  // 4-1. 停工日／復工日（可多次停工；停工日～復工日前一天不計入累計工期）
+  {
+    const dRe = "(\\d{2,3})\\s*[\\/\\-年.]\\s*(\\d{1,2})\\s*[\\/\\-月.]\\s*(\\d{1,2})";
+    const stops = [...t.matchAll(new RegExp("停工日(?:期)?[：:\\s]*" + dRe, "g"))].map((x) => ({ y: +x[1], m: +x[2], d: +x[3] }));
+    const resumes = [...t.matchAll(new RegExp("復工日(?:期)?[：:\\s]*" + dRe, "g"))].map((x) => ({ y: +x[1], m: +x[2], d: +x[3] }));
+    result.stopPeriods = stops.map((st, i) => ({ stop: st, resume: resumes[i] || null }));
+    if (resumes.length > stops.length) result.stopError = "有復工日但找不到對應的停工日";
+  }
+
   // 5. 各種工期
   m = t.match(/契約工期[：:\s]*(\d+(\.\d+)?)/);
   if (m) {
@@ -428,6 +437,23 @@ function parseReport(text) {
     }
   }
   return result;
+}
+
+// 停工天數：停工日起至復工日前一天；尚未復工則算到提報日（含當天）
+function computeStopDays(periods, rocY, rocM, rocD) {
+  const toDate = (x) => new Date(x.y + 1911, x.m - 1, x.d);
+  const report = rocY ? new Date(+rocY + 1911, +rocM - 1, +rocD) : null;
+  let total = 0, error = "";
+  (periods || []).forEach((p) => {
+    const st = toDate(p.stop);
+    const en = p.resume ? toDate(p.resume) : (report ? new Date(report.getTime() + 86400000) : null);
+    const label = `停工日${p.stop.y}/${p.stop.m}/${p.stop.d}` + (p.resume ? `、復工日${p.resume.y}/${p.resume.m}/${p.resume.d}` : "");
+    if (!en) return;
+    const days = Math.round((en - st) / 86400000);
+    if (days <= 0) error = error || `${label}：停工日晚於復工日，請確認日期`;
+    else total += days;
+  });
+  return { total, error };
 }
 
 function computeDays(startY, startM, startD, rocY, rocM, rocD, contractDays, excludeDays, mode, stopDays) {
@@ -555,6 +581,8 @@ function App() {
   const [vendorRemain, setVendorRemain] = useState("");
   const [excludeDays, setExcludeDays] = useState("");
   const [stopDays, setStopDays] = useState("");
+  const [stopPeriods, setStopPeriods] = useState([]);
+  const [stopError, setStopError] = useState("");
   const [durationMode, setDurationMode] = useState("fixed");
   const [autoModeNote, setAutoModeNote] = useState("");
   const [plannedPct, setPlannedPct] = useState("");
@@ -618,6 +646,8 @@ function App() {
     setVendorRemain("");
     setExcludeDays("");
     setStopDays("");
+    setStopPeriods([]);
+    setStopError("");
     setAutoModeNote("");
     setPlannedPct("");
     setActualPct("");
@@ -660,6 +690,12 @@ function App() {
     } else {
       setStartY(""); setStartM(""); setStartD("");
     }
+
+    const periods = r.stopPeriods || [];
+    const stopCalc = computeStopDays(periods, r.rocY, r.rocM, r.rocD);
+    setStopPeriods(periods);
+    setStopError(r.stopError || stopCalc.error);
+    setStopDays(periods.length && !stopCalc.error ? String(stopCalc.total) : "");
 
     setContractDays(r.contractDays || "");
     setVendorAccum(r.accumDays || "");
@@ -736,13 +772,14 @@ function App() {
     if (!projectName) list.push("尚未選擇工程名稱");
     if (!(rocY && rocM && rocD)) list.push("提報日期未填");
     if (!weatherAm || !weatherPm) list.push("天氣未填");
+    if (stopError) list.push(stopError);
     if (auto.accum === "" || auto.remain === "") list.push("開工日期或契約工期不足，無法自算工期");
     else {
       if (vendorAccum === "" || accumMismatch) list.push("累計工期與自算不合");
       if (vendorRemain === "" || remainMismatch) list.push("剩餘工期與自算不合");
     }
     return list;
-  }, [projectName, rocY, rocM, rocD, weatherAm, weatherPm, auto, vendorAccum, vendorRemain, accumMismatch, remainMismatch]);
+  }, [projectName, rocY, rocM, rocD, weatherAm, weatherPm, auto, vendorAccum, vendorRemain, accumMismatch, remainMismatch, stopError]);
   const durationOk = auto.accum !== "" && auto.remain !== "" && vendorAccum !== "" && vendorRemain !== "" && !accumMismatch && !remainMismatch;
   const canCopy = copyBlockers.length === 0;
 
@@ -771,6 +808,9 @@ function App() {
     } else {
       lines.push(`四、本案工期：開工日${startY}/${startM}/${startD}`);
     }
+    (stopPeriods || []).forEach((p) => {
+      lines.push(`停工日${p.stop.y}/${p.stop.m}/${p.stop.d}` + (p.resume ? `、復工日${p.resume.y}/${p.resume.m}/${p.resume.d}` : "（停工中）"));
+    });
 
     lines.push(`(1)契約工期：${useContract}日曆天`);
     lines.push(`(2)不計工期：${formatDays(ex)}日曆天`);
@@ -810,7 +850,7 @@ function App() {
 
   const output = useMemo(() => {
     return projectName || rocY ? buildOutput() : "";
-  }, [projectName, rocY, rocM, rocD, wd, weatherAm, weatherPm, startY, startM, startD, contractDays, excludeDays, durationMode, vendorAccum, vendorRemain, auto, plannedPct, actualPct, workItems, workPeriod, sampling, samplingFound, important, importantFound]);
+  }, [projectName, rocY, rocM, rocD, wd, weatherAm, weatherPm, startY, startM, startD, contractDays, excludeDays, durationMode, vendorAccum, vendorRemain, auto, plannedPct, actualPct, workItems, workPeriod, stopPeriods, sampling, samplingFound, important, importantFound]);
 
   // 複製文字功能
   const copyText = (txt, askSave) => {
