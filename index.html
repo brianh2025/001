@@ -216,8 +216,11 @@ function formatDateRuns(dates) {
 function organizeWorkItems(workText, samplingText) {
   const work = [], mats = [];
   const addWork = (e, text) => {
-    let item = work.find((w) => w.text === text);
+    // 同工項：文字相同，或一方包含另一方（例如「太空包裝土」與「太空包裝土擋水」），合併並保留較完整的寫法
+    const norm = (x) => x.replace(/[，,、；;\s]/g, "");
+    let item = work.find((w) => { const a = norm(w.text), b = norm(text); return a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))); });
     if (!item) { item = { text, dates: [], ranges: [] }; work.push(item); }
+    else if (norm(text).length > norm(item.text).length) item.text = text;
     if (e.end) item.ranges.push(`${e.m}/${e.d}~${e.end.m}/${e.end.d}`);
     else if (e.m) item.dates.push({ m: e.m, d: e.d });
   };
