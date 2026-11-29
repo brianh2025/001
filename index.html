@@ -181,18 +181,77 @@ const isEmptyOrNo = (text) => {
   );
 };
 
-// 整理工作項目：材料／取樣類移到「施工取樣會驗」，工地整理與無施工類刪除（會議、會勘、督導、公文等保留）
-const WORK_DROP_RE = /工地整理|工區整理|環境整理|場地整理|現場整理|無施工|未施工|無進場|未進場|雨天|休息|放假/;
-const WORK_MATERIAL_RE = /進場|送驗|試驗|取樣|試體|抗壓|坍度|材料|抽驗|會驗|拉力|出廠證明/;
-function splitWorkItems(text) {
-  const work = [], materials = [];
-  (text || "").split(/\r?\n/).forEach((line) => {
-    const t = line.replace(/^\s*(?:\(\d+\)|（\d+）|\d+[、)）]|\d+\.(?=\D|\d{1,2}\/))\s*/, "").trim();
-    if (!t || WORK_DROP_RE.test(t)) return;
-    (WORK_MATERIAL_RE.test(t) ? materials : work).push(t);
+// 整理工作項目：
+// - 同一工項跨日期合併（連續日期寫成 11/22~11/23，不連續寫成 11/21、11/24）
+// - 材料／取樣類（含句中的材料片段）移到「施工取樣會驗」，同一材料合併成一行
+// - 刪除工地整理類與無施工類；會議、會勘、督導、公文等保留
+const WORK_DROP_RE = /工地整理|工區整理|工區管理|環境整理|場地整理|現場整理|無施工|未施工|無進場|未進場|雨天|休息|放假/;
+const WORK_MATERIAL_RE = /進場|送驗|試驗|取樣|試體|抗壓|坍度|抽驗|會驗|拉力|出廠證明|材料/;
+const MATERIAL_ACTION_RE = /進場|送驗|試驗|取樣|試體|抗壓|坍度|抽驗|會驗|拉力|出廠證明/;
+const stripItemNo = (line) => line.replace(/^\s*(?:\(\d+\)|（\d+）|\d+[、)）]|\d+\.(?=\D|\d{1,2}[\/.]\d))\s*/, "").trim();
+function parseDatedLine(line) {
+  const t = stripItemNo(line);
+  const m = t.match(/^(\d{1,2})[\/.](\d{1,2})(?:\s*[~～至]\s*(?:(\d{1,2})[\/.])?(\d{1,2}))?(?!\d)\s*[-－:：、]?\s*([\s\S]*)$/);
+  if (m && +m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31 && m[5].trim()) {
+    const end = m[4] ? { m: +(m[3] || m[1]), d: +m[4] } : null;
+    return { m: +m[1], d: +m[2], end, text: m[5].trim() };
+  }
+  return { m: null, d: null, end: null, text: t };
+}
+function formatDateRuns(dates) {
+  // dates: [{m,d}]，依出現順序；連續日期合併成區間
+  const key = (x) => x.m * 100 + x.d;
+  const sorted = dates.slice().sort((a, b) => key(a) - key(b));
+  const runs = [];
+  sorted.forEach((x) => {
+    const last = runs[runs.length - 1];
+    const next = last && new Date(2001, last.to.m - 1, last.to.d + 1);
+    if (last && next.getMonth() + 1 === x.m && next.getDate() === x.d) last.to = x;
+    else if (!last || key(last.to) !== key(x)) runs.push({ from: x, to: x });
+  });
+  return runs.map((r) => key(r.from) === key(r.to) ? `${r.from.m}/${r.from.d}` : `${r.from.m}/${r.from.d}~${r.to.m}/${r.to.d}`).join("、");
+}
+function organizeWorkItems(workText, samplingText) {
+  const work = [], mats = [];
+  const addWork = (e, text) => {
+    let item = work.find((w) => w.text === text);
+    if (!item) { item = { text, dates: [], ranges: [] }; work.push(item); }
+    if (e.end) item.ranges.push(`${e.m}/${e.d}~${e.end.m}/${e.end.d}`);
+    else if (e.m) item.dates.push({ m: e.m, d: e.d });
+  };
+  const addMat = (e, text) => {
+    const pos = text.search(MATERIAL_ACTION_RE);
+    const subject = pos > 0 ? text.slice(0, pos) : "";
+    const action = pos > 0 ? text.slice(pos) : text;
+    let item = mats.find((x) => x.subject === subject && subject !== "");
+    if (!item) { item = { subject, actions: [], dates: [] }; mats.push(item); }
+    if (item.actions.indexOf(action) < 0) item.actions.push(action);
+    if (e.m && !e.end) item.dates.push({ m: e.m, d: e.d });
+  };
+  (workText || "").split(/\r?\n/).forEach((line) => {
+    const e = parseDatedLine(line);
+    if (!e.text || WORK_DROP_RE.test(e.text)) return;
+    const parts = e.text.split(/[，,；;]/).map((p) => p.trim()).filter(Boolean);
+    const matParts = parts.filter((p) => WORK_MATERIAL_RE.test(p));
+    const workParts = parts.filter((p) => !WORK_MATERIAL_RE.test(p) && !WORK_DROP_RE.test(p));
+    if (workParts.length) addWork(e, workParts.join("，"));
+    matParts.forEach((p) => addMat(e, p));
+  });
+  (samplingText || "").split(/\r?\n/).forEach((line) => {
+    const e = parseDatedLine(line);
+    if (!e.text || isEmptyOrNo(e.text)) return;
+    e.text.split(/[，,；;]/).map((p) => p.trim()).filter(Boolean).forEach((p) => addMat(e, p));
   });
   const number = (arr) => arr.map((t, i) => `${i + 1}.${t}`).join("\n");
-  return { work: number(work), materials: number(materials) };
+  const workLines = work.map((w) => {
+    const label = [formatDateRuns(w.dates), ...w.ranges].filter(Boolean).join("、");
+    return (label ? label + " " : "") + w.text;
+  });
+  const matLines = mats.map((x) => {
+    const label = formatDateRuns(x.dates);
+    return (label ? label + " " : "") + x.subject + x.actions.join("、");
+  });
+  return { work: number(workLines), sampling: number(matLines) };
 }
 
 function parseReport(text) {
@@ -319,9 +378,10 @@ function parseReport(text) {
   }
 
   // 8. 本日工作項目
-  m = t.match(/本(?:日|週|周)(?:工作|施工)項目[：:\s]*\n?([\s\S]*?)(?=\n\s*(?:七|八|施工取樣會驗|施工取樣|取樣會驗|重要記事|查驗項目|施工監造工作內容)[、，。:：\s]|$)/);
+  m = t.match(/本(日|週|周)(?:工作|施工)項目[：:\s]*\n?([\s\S]*?)(?=\n\s*(?:七|八|施工取樣會驗|施工取樣|取樣會驗|重要記事|查驗項目|施工監造工作內容)[、，。:：\s]|$)/);
   if (m) {
-    result.workItems = m[1].trim();
+    result.workItems = m[2].trim();
+    result.workPeriod = m[1] === "日" ? "本日" : "本週";
     result.matched.workItems = true;
   }
 
@@ -495,6 +555,7 @@ function App() {
   const [plannedPct, setPlannedPct] = useState("");
   const [actualPct, setActualPct] = useState("");
   const [workItems, setWorkItems] = useState("");
+  const [workPeriod, setWorkPeriod] = useState("本日");
 
   // 新增/選填欄位
   const [sampling, setSampling] = useState("");
@@ -556,6 +617,7 @@ function App() {
     setPlannedPct("");
     setActualPct("");
     setWorkItems("");
+    setWorkPeriod("本日");
     setSampling("");
     setSamplingFound(false);
     setImportant("");
@@ -609,13 +671,10 @@ function App() {
     }
     setPlannedPct(r.plannedPct || "");
     setActualPct(r.actualPct || "");
-    const split = splitWorkItems(r.workItems || "");
-    setWorkItems(split.work);
-    const mergedSampling = split.materials
-      ? [r.sampling, split.materials].filter((x) => x && x.trim()).join("\n").split("\n")
-          .map((l) => l.replace(/^\s*(?:\(\d+\)|（\d+）|\d+[、)）]|\d+\.(?=\D|\d{1,2}\/))\s*/, "").trim())
-          .filter(Boolean).map((t, i) => `${i + 1}.${t}`).join("\n")
-      : (r.sampling || "");
+    const organized = organizeWorkItems(r.workItems || "", r.sampling || "");
+    setWorkItems(organized.work);
+    setWorkPeriod(r.workPeriod || "本日");
+    const mergedSampling = organized.sampling;
 
     if (mergedSampling) {
       setSampling(mergedSampling);
@@ -720,7 +779,7 @@ function App() {
     const cnNums = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
 
     if (!isEmptyOrNo(workItems)) {
-      lines.push(`${cnNums[currentIndex - 1]}、本日工作項目`);
+      lines.push(`${cnNums[currentIndex - 1]}、${workPeriod}工作項目`);
       lines.push(workItems.trim());
       currentIndex++;
     }
@@ -746,7 +805,7 @@ function App() {
 
   const output = useMemo(() => {
     return projectName || rocY ? buildOutput() : "";
-  }, [projectName, rocY, rocM, rocD, wd, weatherAm, weatherPm, startY, startM, startD, contractDays, excludeDays, durationMode, vendorAccum, vendorRemain, auto, plannedPct, actualPct, workItems, sampling, samplingFound, important, importantFound]);
+  }, [projectName, rocY, rocM, rocD, wd, weatherAm, weatherPm, startY, startM, startD, contractDays, excludeDays, durationMode, vendorAccum, vendorRemain, auto, plannedPct, actualPct, workItems, workPeriod, sampling, samplingFound, important, importantFound]);
 
   // 複製文字功能
   const copyText = (txt, askSave) => {
